@@ -23,7 +23,14 @@ DICT_SIZE = 512 << 20
 
 PACKAGE_TAG = 0x9E2A83C1
 GUID_OFFSET = 36
-STOCK_FOLDERS = ["Animations", "Maps", "Sounds", "StaticMeshes", "Textures"]
+STOCK_FOLDERS = ["Animations", "Maps", "Music", "Sounds", "StaticMeshes", "Textures"]
+# The Editor's Choice Edition DVD, a fallback of the port's first run download, has older builds of these local only files.
+DISC_FILES = [
+    "Maps/NvidiaLogo.ut2=487891 d64e6bd1ae393bb3cad8933be35f5446",
+    "StaticMeshes/NvidiaLogo_M.usx=2427650 eecdb5d1d1dc02c67bbcf69019c6e368",
+    "Textures/NvidiaLogo_T.utx=6472224 4f17d8eaae73d153953aa3a7e2030e3d",
+    "Textures/2K4Fonts_kot.utx=17016385 4e10c09e275b259574f1a12720560a8f",
+]
 
 
 def source_files():
@@ -86,31 +93,36 @@ def build_web():
 
 
 def stock_file(retail, path, owned):
-    """Returns the list line of one retail package and compresses it into web/ if nothing else puts it there."""
+    """Returns the GUID, path, size and MD5 of one retail file and compresses a package into web/ if nothing else puts it there.
+    The GUID is None for a file that is not a package."""
     rel = path.relative_to(retail).as_posix()
     data = path.read_bytes()
+    entry = f"{len(data)} {hashlib.md5(data).hexdigest()}"
     if len(data) < GUID_OFFSET + 16 or struct.unpack_from("<I", data)[0] != PACKAGE_TAG:
-        return None
+        return None, rel, entry
     # Maps come from the game server. The web target owns the files of src/ and lists them in files.json,
     # under the spelling they have there, which is the one a download has to ask for.
     if rel.lower() in owned:
         rel = owned[rel.lower()]
     elif not rel.startswith("Maps/") and not (WEB / f"{rel}.br").exists():
         compress(rel, data)
-    guid = "".join(f"{part:08X}" for part in struct.unpack_from("<4I", data, GUID_OFFSET))
-    return f"{guid}={len(data)} {hashlib.md5(data).hexdigest()} {rel}"
+    return "".join(f"{part:08X}" for part in struct.unpack_from("<4I", data, GUID_OFFSET)), rel, entry
 
 
 def build_stock(retail, list_path):
-    files = sorted(p for folder in STOCK_FOLDERS for p in (retail / folder).iterdir() if p.is_file())
+    # Auto*.ut2 are the game's autosaves.
+    files = sorted(p for folder in STOCK_FOLDERS for p in (retail / folder).iterdir()
+                   if p.is_file() and not (folder == "Maps" and p.name.lower().startswith("auto")))
     owned = {p.relative_to(SRC).as_posix().lower(): p.relative_to(SRC).as_posix() for p in source_files()}
     with ThreadPoolExecutor(8) as pool:
-        lines = [line for line in pool.map(lambda p: stock_file(retail, p, owned), files) if line]
+        entries = list(pool.map(lambda p: stock_file(retail, p, owned), files))
     # A GUID that two retail files share does not tell which of them a server means.
-    guids = Counter(line.split("=")[0] for line in lines)
-    lines = [line for line in lines if guids[line.split("=")[0]] == 1]
-    list_path.write_text("\n".join(["[Stock]", *lines, ""]), encoding="ascii", newline="\n")
-    print(f"{list_path} {len(lines)} packages")
+    guids = Counter(guid for guid, _, _ in entries)
+    stock = [f"{guid}={entry} {rel}" for guid, rel, entry in entries if guid and guids[guid] == 1]
+    # The first run setup checks a downloaded game against both sections, Files holds what Stock can't.
+    other = [f"{rel}={entry}" for guid, rel, entry in entries if not guid or guids[guid] > 1] + DISC_FILES
+    list_path.write_text("\n".join(["[Stock]", *stock, "", "[Files]", *other, ""]), encoding="ascii", newline="\n")
+    print(f"{list_path} {len(stock)} packages, {len(other)} other files")
 
 
 def main():
